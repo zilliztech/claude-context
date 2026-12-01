@@ -67,6 +67,8 @@ const BASE_STALENESS_WARN_COMMITS = 10;
  * indexing is `index_codebase`'s job, not a search's.
  */
 const LAZY_REFRESH_MAX_FILES = 200;
+// Per-worktree marker naming the branch a detached checkout indexes as.
+const BRANCH_MARKER_FILE = 'codeindex-branch';
 
 /**
  * Thrown by indexCodebase / processFileList when an AbortSignal fires
@@ -168,6 +170,13 @@ const DEFAULT_IGNORE_PATTERNS = [
 
 export interface ContextConfig {
     embedding?: Embedding;
+    /**
+     * Optional embedder reserved for search queries. When set, a query is
+     * embedded here instead of on `embedding`, so bulk indexing can never queue
+     * in front of it; on failure the query falls back to `embedding`. Must
+     * produce vectors in the same space (same model) as `embedding`.
+     */
+    queryEmbedding?: Embedding;
     vectorDatabase?: VectorDatabase;
     codeSplitter?: Splitter;
     supportedExtensions?: string[];
@@ -181,6 +190,7 @@ export class Context {
     private static readonly MAX_COLLECTION_NAME_LENGTH = 255;
 
     private embedding: Embedding;
+    private queryEmbedding: Embedding | null;
     private vectorDatabase: VectorDatabase;
     private codeSplitter: Splitter;
     private supportedExtensions: string[];
@@ -213,6 +223,9 @@ export class Context {
         // a re-clone at a different path). Enabled by default; opt out with
         // EMBEDDING_CACHE=false. Override the location with EMBEDDING_CACHE_DIR.
         this.embedding = this.maybeWrapWithEmbeddingCache(this.embedding);
+        // Deliberately not cache-wrapped: a query is embedded once per search,
+        // and query strings have no business in the shared chunk cache.
+        this.queryEmbedding = config.queryEmbedding || null;
 
         if (!config.vectorDatabase) {
             throw new Error('VectorDatabase is required. Please provide a vectorDatabase instance in the config.');
@@ -280,6 +293,22 @@ export class Context {
      */
     getEmbedding(): Embedding {
         return this.embedding;
+    }
+
+    /**
+     * Embed a search query: on the reserved query embedder when one is
+     * configured, else on the bulk embedder. A query embedder that fails (down,
+     * timed out) costs the caller a fallback, never the search.
+     */
+    async embedQuery(query: string): Promise<EmbeddingVector> {
+        if (this.queryEmbedding) {
+            try {
+                return await this.queryEmbedding.embed(query);
+            } catch (error: any) {
+                console.warn(`[Context] ⚠️  Query embedder failed, falling back to the bulk embedder: ${error?.message || String(error)}`);
+            }
+        }
+        return this.embedding.embed(query);
     }
 
     /**
@@ -402,7 +431,10 @@ export class Context {
         }
         let result: { branch: string; repoId: string } | null;
         try {
-            const branch = execFileSync('git', ['-C', codebasePath, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8' }).trim();
+            let branch = execFileSync('git', ['-C', codebasePath, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8' }).trim();
+            if (branch === 'HEAD') {
+                branch = this.detachedBranchMarker(codebasePath) ?? branch;
+            }
             const commonDir = execFileSync('git', ['-C', codebasePath, 'rev-parse', '--git-common-dir'], { encoding: 'utf-8' }).trim();
             const absCommon = path.resolve(codebasePath, commonDir);
             const repoId = crypto.createHash('md5').update(absCommon).digest('hex').substring(0, 8);
@@ -413,6 +445,58 @@ export class Context {
         }
         this.gitCtxCache.set(cacheKey, result);
         return result;
+    }
+
+    /**
+     * The branch a DETACHED worktree indexes as, from a `codeindex-branch` file in
+     * its own git dir (`.git/worktrees/<name>/`), or null when there is none.
+     *
+     * The base index has to be built from a checkout tagged as the base branch,
+     * but git lets only one worktree have that branch checked out — usually a
+     * developer's — and following origin from there would move their checkout.
+     * A managed checkout detached at origin/<base>, marked this way, can be moved
+     * freely. The marker lives in the per-worktree git dir, so it can never leak
+     * onto another worktree of the repo.
+     */
+    private detachedBranchMarker(codebasePath: string): string | null {
+        try {
+            const gitDir = execFileSync('git', ['-C', codebasePath, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf-8' }).trim();
+            const marked = fs.readFileSync(path.join(gitDir, BRANCH_MARKER_FILE), 'utf-8').trim();
+            return marked.length > 0 ? marked : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * How a checkout relates to its repository's base index: `managed` for a
+     * detached checkout marked to index as the base branch, `unmanaged` for an
+     * ordinary checkout that happens to have the base branch checked out, and
+     * `not-base` for everything else (including non-git paths). Paired with
+     * repositoryId so a caller can tell when two checkouts would both write base
+     * rows into the same collection.
+     */
+    public baseCheckoutRole(codebasePath: string): 'managed' | 'unmanaged' | 'not-base' {
+        const ctx = this.gitContext(codebasePath);
+        if (ctx === null || ctx.branch !== this.baseBranch()) {
+            return 'not-base';
+        }
+        return this.detachedBranchMarker(codebasePath) !== null ? 'managed' : 'unmanaged';
+    }
+
+    /** The shared-collection key of a checkout's repository, or null outside git. */
+    public repositoryId(codebasePath: string): string | null {
+        return this.gitContext(codebasePath)?.repoId ?? null;
+    }
+
+    /**
+     * Whether this path shares its collection with the other worktrees of its
+     * repository (the branch overlay), rather than owning a per-path collection.
+     * For a shared collection, "the collection has rows" says nothing about
+     * whether THIS path was ever indexed.
+     */
+    public isRepositoryShared(codebasePath: string): boolean {
+        return this.gitContext(codebasePath) !== null;
     }
 
     /**
@@ -451,12 +535,23 @@ export class Context {
      * locally) so callers fall back to indexing all files.
      */
     private touchedFiles(codebasePath: string): Set<string> | null {
-        const base = this.baseBranch();
         try {
-            // Tracked files differing from the base tip, excluding deletions.
+            // Files this branch changed since it left base: diff against the
+            // merge-base, not the base tip. Against the tip, every commit base
+            // gained since the branch was cut reads as a branch edit, so a branch
+            // with no commits of its own measured 6,118 "touched" files (10,190
+            // against a stale local base) where the truth was 0 — the overlay
+            // then re-indexes most of the repo and shadows fresher base rows with
+            // the worktree's older copies. Prefer origin/<base>: the shared base
+            // index follows origin, and a local base branch may be weeks behind.
+            const forkPoint = execFileSync(
+                'git',
+                ['-C', codebasePath, 'merge-base', 'HEAD', this.baseRef(codebasePath)],
+                { encoding: 'utf-8' }
+            ).trim();
             const diff = execFileSync(
                 'git',
-                ['-C', codebasePath, 'diff', '--name-only', '--diff-filter=d', base, '--'],
+                ['-C', codebasePath, 'diff', '--name-only', '--no-renames', '--diff-filter=d', forkPoint, '--'],
                 { encoding: 'utf-8' }
             );
             const untracked = execFileSync(
@@ -477,6 +572,17 @@ export class Context {
         } catch {
             // e.g. base branch not present locally → can't scope, index everything.
             return null;
+        }
+    }
+
+    /** origin/<base> when the remote-tracking ref exists, else the local <base>. */
+    private baseRef(codebasePath: string): string {
+        const base = this.baseBranch();
+        try {
+            execFileSync('git', ['-C', codebasePath, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`], { encoding: 'utf-8' });
+            return `origin/${base}`;
+        } catch {
+            return base;
         }
     }
 
@@ -630,6 +736,13 @@ export class Context {
      * Record which commit the base index now reflects. Called after a successful
      * index run on the base branch — the only time base rows change.
      */
+    private stampBaseIfBaseBranch(codebasePath: string): void {
+        const ctx = this.gitContext(codebasePath);
+        if (ctx !== null && ctx.branch === this.baseBranch()) {
+            this.recordBaseIndexCommit(codebasePath);
+        }
+    }
+
     private recordBaseIndexCommit(codebasePath: string): void {
         try {
             const commit = execFileSync('git', ['-C', codebasePath, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
@@ -993,6 +1106,9 @@ export class Context {
             );
         }
 
+        // An incremental sync of a base-branch checkout moves base rows just as a
+        // full index does; stamp it so drift is measured from what is indexed now.
+        this.stampBaseIfBaseBranch(codebasePath);
         console.log(`[Context] ✅ Re-indexing complete. Added: ${added.length}, Removed: ${removed.length}, Modified: ${modified.length}`);
         progressCallback?.({ phase: 'Re-indexing complete!', current: totalChanges, total: totalChanges, percentage: 100 });
 
@@ -1054,14 +1170,16 @@ export class Context {
 
         const branch = this.resolveBranch(codebasePath);
         const base = this.baseBranch();
+        // Embed once: both overlay passes search with the same query vector.
+        const queryEmbedding = await this.embedQuery(query);
 
         // A search from the base branch (or with the overlay off) sees only its own
         // branch's rows — the branch filter scopes it to a single namespace.
         if (!this.isOverlayBranch(codebasePath)) {
             const scoped = this.composeFilter(filterExpr, `branch == "${branch}"`);
             const results = isHybrid === true
-                ? await this.hybridSearchMapped(collectionName, query, topK, scoped)
-                : await this.vectorSearchMapped(collectionName, query, topK, threshold, scoped);
+                ? await this.hybridSearchMapped(collectionName, query, queryEmbedding, topK, scoped)
+                : await this.vectorSearchMapped(collectionName, queryEmbedding, topK, threshold, scoped);
             const dedupedResults = this.deduplicateResults(results);
             console.log(`[Context] ✅ Found ${results.length} results, ${dedupedResults.length} after dedup`);
             return dedupedResults;
@@ -1073,11 +1191,11 @@ export class Context {
         const mainFilter = this.composeFilter(filterExpr, `branch == "${base}"`);
 
         const branchResults = isHybrid === true
-            ? await this.hybridSearchMapped(collectionName, query, topK, branchFilter)
-            : await this.vectorSearchMapped(collectionName, query, topK, threshold, branchFilter);
+            ? await this.hybridSearchMapped(collectionName, query, queryEmbedding, topK, branchFilter)
+            : await this.vectorSearchMapped(collectionName, queryEmbedding, topK, threshold, branchFilter);
         const mainResults = isHybrid === true
-            ? await this.hybridSearchMapped(collectionName, query, topK, mainFilter)
-            : await this.vectorSearchMapped(collectionName, query, topK, threshold, mainFilter);
+            ? await this.hybridSearchMapped(collectionName, query, queryEmbedding, topK, mainFilter)
+            : await this.vectorSearchMapped(collectionName, queryEmbedding, topK, threshold, mainFilter);
 
         const branchPaths = await this.getBranchPaths(collectionName, branch);
         const merged = [
@@ -1094,9 +1212,7 @@ export class Context {
      * Run a single hybrid (dense + sparse RRF) search and map to SemanticSearchResult[]
      * without dedup so callers can merge multiple passes. filterExpr scopes the rows.
      */
-    private async hybridSearchMapped(collectionName: string, query: string, topK: number, filterExpr?: string): Promise<SemanticSearchResult[]> {
-        const queryEmbedding: EmbeddingVector = await this.embedding.embed(query);
-
+    private async hybridSearchMapped(collectionName: string, query: string, queryEmbedding: EmbeddingVector, topK: number, filterExpr?: string): Promise<SemanticSearchResult[]> {
         const searchRequests: HybridSearchRequest[] = [
             { data: queryEmbedding.vector, anns_field: "vector", param: { "nprobe": 10 }, limit: topK },
             { data: query, anns_field: "sparse_vector", param: { "drop_ratio_search": 0.2 }, limit: topK }
@@ -1122,9 +1238,7 @@ export class Context {
      * Run a single dense vector search and map to SemanticSearchResult[] without
      * dedup so callers can merge multiple passes. filterExpr scopes the rows.
      */
-    private async vectorSearchMapped(collectionName: string, query: string, topK: number, threshold: number, filterExpr?: string): Promise<SemanticSearchResult[]> {
-        const queryEmbedding: EmbeddingVector = await this.embedding.embed(query);
-
+    private async vectorSearchMapped(collectionName: string, queryEmbedding: EmbeddingVector, topK: number, threshold: number, filterExpr?: string): Promise<SemanticSearchResult[]> {
         const searchResults: VectorSearchResult[] = await this.vectorDatabase.search(
             collectionName,
             queryEmbedding.vector,
