@@ -119,6 +119,39 @@ Create or edit the `~/.qwen/settings.json` file and add the following configurat
 </details>
 
 <details>
+<summary><strong>AtomCode</strong></summary>
+
+AtomCode is an MCP host — it reads global MCP servers from `~/.atomcode/mcp.json`:
+
+```bash
+atomcode mcp add claude-context --global -- \
+  npx @zilliz/claude-context-mcp@latest
+```
+
+or add the entry by hand:
+
+```json
+{
+  "mcpServers": {
+    "claude-context": {
+      "command": "npx",
+      "args": ["@zilliz/claude-context-mcp@latest"],
+      "env": {
+        "OPENAI_API_KEY": "your-openai-api-key",
+        "MILVUS_ADDRESS": "your-zilliz-cloud-public-endpoint",
+        "MILVUS_TOKEN": "your-zilliz-cloud-api-key"
+      }
+    }
+  }
+}
+```
+
+Note that `MILVUS_ADDRESS` must be set explicitly in this file — unlike the
+`claude mcp add` example above, there is no interactive prompt to fill it in.
+
+</details>
+
+<details>
 <summary><strong>Cursor</strong></summary>
 
 Go to: `Settings` -> `Cursor Settings` -> `MCP` -> `Add new global MCP server`
