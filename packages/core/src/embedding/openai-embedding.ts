@@ -171,6 +171,10 @@ export class OpenAIEmbedding extends Embedding {
             'text-embedding-ada-002': {
                 dimension: 1536,
                 description: 'Legacy model (use text-embedding-3-small instead)'
+            },
+            'assetfeed/assetfeed-embed-v1': {
+                dimension: 1024,
+                description: 'AssetFeed embedding model, 1024 dimensions (OpenAI-compatible endpoint)'
             }
         };
     }
