@@ -42,6 +42,20 @@ Claude Context supports a global configuration file at `~/.context/.env` to simp
 
 > **📖 For detailed provider-specific configuration examples and setup instructions, see the [MCP Configuration Guide](../../packages/mcp/README.md#embedding-provider-configuration).**
 
+### Using AssetFeed embeddings (OpenAI-compatible)
+
+Any OpenAI-compatible embeddings endpoint works through `OPENAI_BASE_URL`. For [AssetFeed embeddings](https://assetfeed.com/models/embeddings?utm_source=zilliztech-claude-context&utm_medium=integration), put your AssetFeed API key in `OPENAI_API_KEY` ([get a key](https://assetfeed.com/api-keys?utm_source=zilliztech-claude-context&utm_medium=integration)). The endpoint accepts at most 64 inputs per request, so set `EMBEDDING_BATCH_SIZE=64`:
+
+```bash
+EMBEDDING_PROVIDER=OpenAI
+OPENAI_API_KEY=your-assetfeed-api-key
+OPENAI_BASE_URL=https://api.assetfeed.com/api/v1/models
+EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1
+EMBEDDING_BATCH_SIZE=64
+```
+
+The model returns 1024-dimensional vectors.
+
 ### Vector Database
 | Variable | Description | Default |
 |----------|-------------|---------|
