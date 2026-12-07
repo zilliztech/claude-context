@@ -241,7 +241,10 @@ This tool is versatile and can be used before completing various tasks to retrie
                     return await this.toolHandlers.handleGetIndexingStatus(args);
 
                 default:
-                    throw new Error(`Unknown tool: ${name}`);
+                    return {
+                        content: [{ type: "text", text: `Unknown tool: ${name}` }],
+                        isError: true,
+                    };
             }
         });
     }
