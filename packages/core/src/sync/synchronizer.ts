@@ -5,8 +5,11 @@ import { MerkleDAG } from './merkle';
 import * as os from 'os';
 import { IgnoreMatcher } from '../utils/ignore-matcher';
 
+type FileChanges = { added: string[], removed: string[], modified: string[] };
+
 export class FileSynchronizer {
     private fileHashes: Map<string, string>;
+    private pending = new Set<string>();
     private merkleDAG: MerkleDAG;
     private rootDir: string;
     private snapshotPath: string;
@@ -135,7 +138,10 @@ export class FileSynchronizer {
         console.log(`[Synchronizer] File synchronizer initialized. Loaded ${this.fileHashes.size} file hashes.`);
     }
 
-    public async checkForChanges(): Promise<{ added: string[], removed: string[], modified: string[] }> {
+    /** When applying index changes, only acknowledge the scan after the callback succeeds. */
+    public async checkForChanges(
+        apply?: (changes: FileChanges, previouslyPending: ReadonlySet<string>) => Promise<void>
+    ): Promise<FileChanges> {
         console.log('[Synchronizer] Checking for file changes...');
 
         const newFileHashes = await this.generateFileHashes(this.rootDir);
@@ -144,14 +150,24 @@ export class FileSynchronizer {
         // Compare the DAGs
         const changes = MerkleDAG.compare(this.merkleDAG, newMerkleDAG);
 
-        // If there are any changes in the DAG, do a file-level comparison
-        if (changes.added.length > 0 || changes.removed.length > 0) {
-            console.log('[Synchronizer] Merkle DAG has changed. Comparing file states...');
+        if (changes.added.length > 0 || changes.removed.length > 0 || this.pending.size > 0) {
+            console.log('[Synchronizer] Comparing file states for changed or pending paths...');
             const fileChanges = this.compareStates(this.fileHashes, newFileHashes);
 
+            if (apply) {
+                // Index writes can partially succeed. Remember the affected paths even if
+                // their contents revert to the last committed hashes before the next scan.
+                const previous = this.pending;
+                const pending = [...fileChanges.added, ...fileChanges.removed, ...fileChanges.modified];
+                await this.saveSnapshot(this.fileHashes, this.merkleDAG, pending);
+                this.pending = new Set(pending);
+                await apply(fileChanges, previous);
+            }
+
+            await this.saveSnapshot(newFileHashes, newMerkleDAG);
+            this.pending.clear();
             this.fileHashes = newFileHashes;
             this.merkleDAG = newMerkleDAG;
-            await this.saveSnapshot();
 
             console.log(`[Synchronizer] Found changes: ${fileChanges.added.length} added, ${fileChanges.removed.length} removed, ${fileChanges.modified.length} modified.`);
             return fileChanges;
@@ -161,7 +177,7 @@ export class FileSynchronizer {
         return { added: [], removed: [], modified: [] };
     }
 
-    private compareStates(oldHashes: Map<string, string>, newHashes: Map<string, string>): { added: string[], removed: string[], modified: string[] } {
+    private compareStates(oldHashes: Map<string, string>, newHashes: Map<string, string>): FileChanges {
         const added: string[] = [];
         const removed: string[] = [];
         const modified: string[] = [];
@@ -171,14 +187,13 @@ export class FileSynchronizer {
             const [file, hash] = newEntries[i];
             if (!oldHashes.has(file)) {
                 added.push(file);
-            } else if (oldHashes.get(file) !== hash) {
+            } else if (oldHashes.get(file) !== hash || this.pending.has(file)) {
                 modified.push(file);
             }
         }
 
-        const oldKeys = Array.from(oldHashes.keys());
-        for (let i = 0; i < oldKeys.length; i++) {
-            const file = oldKeys[i];
+        // An interrupted addition can leave chunks behind even if the file is now gone.
+        for (const file of new Set([...oldHashes.keys(), ...this.pending])) {
             if (!newHashes.has(file)) {
                 removed.push(file);
             }
@@ -191,22 +206,24 @@ export class FileSynchronizer {
         return this.fileHashes.get(filePath);
     }
 
-    private async saveSnapshot(): Promise<void> {
+    private async saveSnapshot(fileHashes: Map<string, string>, merkleDAG: MerkleDAG, pending?: string[]): Promise<void> {
         const merkleDir = path.dirname(this.snapshotPath);
         await fs.mkdir(merkleDir, { recursive: true });
 
-        // Convert Map to array without using iterator
-        const fileHashesArray: [string, string][] = [];
-        const keys = Array.from(this.fileHashes.keys());
-        keys.forEach(key => {
-            fileHashesArray.push([key, this.fileHashes.get(key)!]);
-        });
-
         const data = JSON.stringify({
-            fileHashes: fileHashesArray,
-            merkleDAG: this.merkleDAG.serialize()
+            fileHashes: Array.from(fileHashes.entries()),
+            pending,
+            // initialize() rebuilds the DAG from hashes when resuming a pending scan.
+            merkleDAG: pending ? undefined : merkleDAG.serialize()
         });
-        await fs.writeFile(this.snapshotPath, data, 'utf-8');
+        const tempPath = `${this.snapshotPath}.${crypto.randomUUID()}.tmp`;
+        try {
+            await fs.writeFile(tempPath, data, 'utf-8');
+            await fs.rename(tempPath, this.snapshotPath);
+        } catch (error) {
+            await fs.rm(tempPath, { force: true });
+            throw error;
+        }
         console.log(`Saved snapshot to ${this.snapshotPath}`);
     }
 
@@ -214,6 +231,7 @@ export class FileSynchronizer {
         try {
             const data = await fs.readFile(this.snapshotPath, 'utf-8');
             const obj = JSON.parse(data);
+            this.pending = new Set(obj.pending);
 
             // Reconstruct Map without using constructor with iterator
             this.fileHashes = new Map();
@@ -230,7 +248,7 @@ export class FileSynchronizer {
                 console.log(`Snapshot file not found at ${this.snapshotPath}. Generating new one.`);
                 this.fileHashes = await this.generateFileHashes(this.rootDir);
                 this.merkleDAG = this.buildMerkleDAG(this.fileHashes);
-                await this.saveSnapshot();
+                await this.saveSnapshot(this.fileHashes, this.merkleDAG);
             } else {
                 throw error;
             }

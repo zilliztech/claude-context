@@ -59,9 +59,12 @@ describe('Context file chunk deletion filter', () => {
         };
         const context = new Context({ embedding: new TestEmbedding(), vectorDatabase, codeSplitter });
         const codebasePath = '/project';
-        const synchronizer = {
-            checkForChanges: jest.fn().mockResolvedValue({ added: [], removed: [relativePath], modified: [] }),
-        } as unknown as FileSynchronizer;
+        const synchronizer = new FileSynchronizer(codebasePath);
+        jest.spyOn(synchronizer, 'checkForChanges').mockImplementation(async apply => {
+            const changes = { added: [], removed: [relativePath], modified: [] };
+            await apply?.(changes, new Set());
+            return changes;
+        });
         context.setSynchronizer(context.getCollectionName(codebasePath), synchronizer);
 
         await context.reindexByChange(codebasePath);
