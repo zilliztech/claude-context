@@ -4,6 +4,7 @@ import * as path from 'path';
 import { Context, EmbeddingError } from './context';
 import { Embedding, EmbeddingVector } from './embedding';
 import { Splitter, CodeChunk } from './splitter';
+import { FileSynchronizer } from './sync/synchronizer';
 import { VectorDatabase } from './vectordb';
 
 type EmbeddingMode = 'throw' | 'empty' | 'short';
@@ -124,6 +125,93 @@ describe('Context embedding failure handling', () => {
         await fs.writeFile(path.join(project, 'two.ts'), 'const two = 2;');
         return project;
     }
+
+    describe('incremental reindexing', () => {
+        let project: string;
+        let embedding: FailingEmbedding;
+        let vectorDatabase: jest.Mocked<VectorDatabase>;
+        let context: Context;
+        const batch = [{ vector: [1, 0, 0], dimension: 3 }];
+
+        const createContext = () => new Context({ embedding, vectorDatabase, codeSplitter: new OneChunkSplitter() });
+
+        beforeEach(async () => {
+            project = await createProject();
+            embedding = new FailingEmbedding('throw');
+            vectorDatabase = createVectorDatabase();
+            context = createContext();
+        });
+
+        afterEach(async () => {
+            await FileSynchronizer.deleteSnapshot(project);
+        });
+
+        it.each(['same context', 'fresh context'])('retries a failed edit with the %s', async mode => {
+            await context.reindexByChange(project);
+            await fs.writeFile(path.join(project, 'one.ts'), 'const one = 42;');
+            vectorDatabase.query.mockResolvedValueOnce([{ id: 'old' }]);
+            await expect(context.reindexByChange(project)).rejects.toThrow(EmbeddingError);
+            expect(vectorDatabase.delete).toHaveBeenCalledWith(expect.any(String), ['old']);
+            expect(vectorDatabase.insert).not.toHaveBeenCalled();
+
+            if (mode === 'fresh context') {
+                context = createContext();
+            }
+            jest.spyOn(embedding, 'embedBatch').mockResolvedValue(batch);
+            expect(await context.reindexByChange(project)).toEqual({ added: 0, removed: 0, modified: 1 });
+            expect(vectorDatabase.insert.mock.calls[0][1]).toMatchObject([
+                { relativePath: 'one.ts', content: 'const one = 42;' },
+            ]);
+            expect(await context.reindexByChange(project)).toEqual({ added: 0, removed: 0, modified: 0 });
+            expect(vectorDatabase.insert).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([
+            { size: 1, hybrid: false },
+            { size: 100, hybrid: true },
+        ])('retries a failed addition (batch size $size, hybrid $hybrid)', async ({ size, hybrid }) => {
+            process.env.EMBEDDING_BATCH_SIZE = String(size);
+            process.env.HYBRID_MODE = String(hybrid);
+            await context.reindexByChange(project);
+            await fs.writeFile(path.join(project, 'new.ts'), 'const added = 3;');
+            jest.spyOn(embedding, 'embedBatch').mockResolvedValue(batch);
+            const insert = hybrid ? vectorDatabase.insertHybrid : vectorDatabase.insert;
+            insert.mockRejectedValueOnce(new Error('write timed out'));
+
+            await expect(context.reindexByChange(project)).rejects.toThrow('write timed out');
+            expect(vectorDatabase.query).not.toHaveBeenCalled();
+
+            // The server may have accepted the write before the client timed out.
+            vectorDatabase.query.mockResolvedValueOnce([{ id: 'partial' }]);
+            const retry = createContext();
+            expect(await retry.reindexByChange(project)).toEqual({ added: 1, removed: 0, modified: 0 });
+            expect(vectorDatabase.delete).toHaveBeenCalledWith(expect.any(String), ['partial']);
+            expect(await retry.reindexByChange(project)).toEqual({ added: 0, removed: 0, modified: 0 });
+            expect(insert).toHaveBeenCalledTimes(2);
+        });
+
+        it('cleans up a partial insert and restores a reverted edit after a failed batch', async () => {
+            process.env.EMBEDDING_BATCH_SIZE = '1';
+            await context.reindexByChange(project);
+            const added = path.join(project, 'new.ts');
+            const edited = path.join(project, 'one.ts');
+            await fs.writeFile(added, 'const added = 3;');
+            await fs.writeFile(edited, 'const one = 42;');
+            const embed = jest.spyOn(embedding, 'embedBatch').mockResolvedValueOnce(batch);
+            await expect(context.reindexByChange(project)).rejects.toThrow(EmbeddingError);
+            expect(vectorDatabase.insert.mock.calls[0][1][0].relativePath).toBe('new.ts');
+
+            await fs.unlink(added);
+            await fs.writeFile(edited, 'const one = 1;');
+            vectorDatabase.query.mockResolvedValueOnce([{ id: 'partial' }]);
+            embed.mockResolvedValue(batch);
+            expect(await createContext().reindexByChange(project)).toEqual({ added: 0, removed: 1, modified: 1 });
+            expect(vectorDatabase.delete).toHaveBeenCalledWith(expect.any(String), ['partial']);
+            expect(vectorDatabase.insert.mock.calls[1][1]).toMatchObject([
+                { relativePath: 'one.ts', content: 'const one = 1;' },
+            ]);
+        });
+    });
 
     it('propagates embedding API errors instead of treating them as file skips', async () => {
         process.env.EMBEDDING_BATCH_SIZE = '1';

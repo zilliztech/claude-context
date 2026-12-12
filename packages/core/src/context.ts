@@ -408,7 +408,7 @@ export class Context {
                 });
             },
             splitter,
-            signal
+            { signal }
         );
 
         console.log(`[Context] ✅ Codebase indexing completed! Processed ${result.processedFiles} files in total, generated ${result.totalChunks} code chunks`);
@@ -453,48 +453,42 @@ export class Context {
         const currentSynchronizer = this.synchronizers.get(collectionName)!;
 
         progressCallback?.({ phase: 'Checking for file changes...', current: 0, total: 100, percentage: 0 });
-        const { added, removed, modified } = await currentSynchronizer.checkForChanges();
-        const totalChanges = added.length + removed.length + modified.length;
+        const { added, removed, modified } = await currentSynchronizer.checkForChanges(async (changes, pending) => {
+            const { added, removed, modified } = changes;
+            const total = added.length + removed.length + modified.length;
+            let current = 0;
+            const updateProgress = (phase: string) => {
+                current++;
+                progressCallback?.({ phase, current, total, percentage: Math.round(current / total * 100) });
+            };
 
+            for (const file of removed) {
+                await this.deleteFileChunks(collectionName, file);
+                updateProgress(`Removed ${file}`);
+            }
+
+            // A previous attempt may have inserted some chunks for a newly added file.
+            for (const file of [...modified, ...added.filter(file => pending.has(file))]) {
+                await this.deleteFileChunks(collectionName, file);
+            }
+
+            const filesToIndex = [...added, ...modified].map(file => path.join(codebasePath, file));
+            if (filesToIndex.length > 0) {
+                await this.processFileList(
+                    filesToIndex,
+                    codebasePath,
+                    (filePath, fileIndex, totalFiles) => updateProgress(`Indexed ${filePath} (${fileIndex}/${totalFiles})`),
+                    splitter,
+                    { incremental: true }
+                );
+            }
+        });
+
+        const totalChanges = added.length + removed.length + modified.length;
         if (totalChanges === 0) {
             progressCallback?.({ phase: 'No changes detected', current: 100, total: 100, percentage: 100 });
             console.log('[Context] ✅ No file changes detected.');
             return { added: 0, removed: 0, modified: 0 };
-        }
-
-        console.log(`[Context] 🔄 Found changes: ${added.length} added, ${removed.length} removed, ${modified.length} modified.`);
-
-        let processedChanges = 0;
-        const updateProgress = (phase: string) => {
-            processedChanges++;
-            const percentage = Math.round((processedChanges / (removed.length + modified.length + added.length)) * 100);
-            progressCallback?.({ phase, current: processedChanges, total: totalChanges, percentage });
-        };
-
-        // Handle removed files
-        for (const file of removed) {
-            await this.deleteFileChunks(collectionName, file);
-            updateProgress(`Removed ${file}`);
-        }
-
-        // Handle modified files
-        for (const file of modified) {
-            await this.deleteFileChunks(collectionName, file);
-            updateProgress(`Deleted old chunks for ${file}`);
-        }
-
-        // Handle added and modified files
-        const filesToIndex = [...added, ...modified].map(f => path.join(codebasePath, f));
-
-        if (filesToIndex.length > 0) {
-            await this.processFileList(
-                filesToIndex,
-                codebasePath,
-                (filePath, fileIndex, totalFiles) => {
-                    updateProgress(`Indexed ${filePath} (${fileIndex}/${totalFiles})`);
-                },
-                splitter
-            );
         }
 
         console.log(`[Context] ✅ Re-indexing complete. Added: ${added.length}, Removed: ${removed.length}, Modified: ${modified.length}`);
@@ -853,7 +847,7 @@ export class Context {
         codebasePath: string,
         onFileProcessed?: (filePath: string, fileIndex: number, totalFiles: number) => void,
         splitter: Splitter = this.codeSplitter,
-        signal?: AbortSignal
+        { signal, incremental }: { signal?: AbortSignal; incremental?: boolean } = {}
     ): Promise<{ processedFiles: number; totalChunks: number; status: 'completed' | 'limit_reached' }> {
         const isHybrid = this.getIsHybrid();
         const EMBEDDING_BATCH_SIZE = Math.max(1, parseInt(envManager.get('EMBEDDING_BATCH_SIZE') || '100', 10));
@@ -865,6 +859,19 @@ export class Context {
         let totalChunks = 0;
         let limitReached = false;
 
+        const flush = async () => {
+            try {
+                await this.processChunkBuffer(chunkBuffer);
+            } catch (error) {
+                // A failed write must not acknowledge the incremental snapshot.
+                if (incremental || error instanceof EmbeddingError) {
+                    throw error;
+                }
+                console.error(`[Context] ❌ Failed to process chunk batch for ${isHybrid ? 'hybrid' : 'regular'}:`, error);
+            }
+            chunkBuffer = [];
+        };
+
         for (let i = 0; i < filePaths.length; i++) {
             // Cooperative cancellation: bail out at the next file boundary so the
             // caller (e.g. clear_index) can rely on no further inserts/snapshot
@@ -875,10 +882,11 @@ export class Context {
 
             const filePath = filePaths[i];
 
+            let chunks: CodeChunk[];
             try {
                 const content = await fs.promises.readFile(filePath, 'utf-8');
                 const language = this.getLanguageFromExtension(path.extname(filePath));
-                const chunks = await splitter.split(content, language, filePath);
+                chunks = await splitter.split(content, language, filePath);
 
                 // Log files with many chunks or large content
                 if (chunks.length > 50) {
@@ -886,69 +894,39 @@ export class Context {
                 } else if (content.length > 100000) {
                     console.log(`📄 Large file ${filePath}: ${Math.round(content.length / 1024)}KB -> ${chunks.length} chunks`);
                 }
-
-                // Add chunks to buffer
-                for (const chunk of chunks) {
-                    chunkBuffer.push({ chunk, codebasePath });
-                    totalChunks++;
-
-                    // Process batch when buffer reaches EMBEDDING_BATCH_SIZE
-                    if (chunkBuffer.length >= EMBEDDING_BATCH_SIZE) {
-                        try {
-                            await this.processChunkBuffer(chunkBuffer);
-                        } catch (error) {
-                            // Embedding errors (such as API having no quota) halt the entire indexing process and propagate upwards.
-                            if (error instanceof EmbeddingError) {
-                                throw error;
-                            }
-                            const searchType = isHybrid === true ? 'hybrid' : 'regular';
-                            console.error(`[Context] ❌ Failed to process chunk batch for ${searchType}:`, error);
-                            if (error instanceof Error) {
-                                console.error('[Context] Stack trace:', error.stack);
-                            }
-                        } finally {
-                            chunkBuffer = []; // Always clear buffer, even on failure
-                        }
-                    }
-
-                    // Check if chunk limit is reached
-                    if (totalChunks >= CHUNK_LIMIT) {
-                        console.warn(`[Context] ⚠️  Chunk limit of ${CHUNK_LIMIT} reached. Stopping indexing.`);
-                        limitReached = true;
-                        break; // Exit the inner loop (over chunks)
-                    }
-                }
-
-                processedFiles++;
-                onFileProcessed?.(filePath, i + 1, filePaths.length);
-
-                if (limitReached) {
-                    break; // Exit the outer loop (over files)
-                }
-
             } catch (error) {
                 if (error instanceof EmbeddingError) {
                     throw error;
                 }
                 console.warn(`[Context] ⚠️  Skipping file ${filePath}: ${error}`);
+                continue;
+            }
+
+            for (const chunk of chunks) {
+                chunkBuffer.push({ chunk, codebasePath });
+                totalChunks++;
+
+                if (chunkBuffer.length >= EMBEDDING_BATCH_SIZE) {
+                    await flush();
+                }
+
+                if (totalChunks >= CHUNK_LIMIT) {
+                    console.warn(`[Context] ⚠️  Chunk limit of ${CHUNK_LIMIT} reached. Stopping indexing.`);
+                    limitReached = true;
+                    break;
+                }
+            }
+
+            processedFiles++;
+            onFileProcessed?.(filePath, i + 1, filePaths.length);
+            if (limitReached) {
+                break;
             }
         }
 
         // Process any remaining chunks in the buffer (skip if cancelled).
         if (chunkBuffer.length > 0 && !signal?.aborted) {
-            const searchType = isHybrid === true ? 'hybrid' : 'regular';
-            console.log(`📝 Processing final batch of ${chunkBuffer.length} chunks for ${searchType}`);
-            try {
-                await this.processChunkBuffer(chunkBuffer);
-            } catch (error) {
-                if (error instanceof EmbeddingError) {
-                    throw error;
-                }
-                console.error(`[Context] ❌ Failed to process final chunk batch for ${searchType}:`, error);
-                if (error instanceof Error) {
-                    console.error('[Context] Stack trace:', error.stack);
-                }
-            }
+            await flush();
         }
 
         if (signal?.aborted) {
