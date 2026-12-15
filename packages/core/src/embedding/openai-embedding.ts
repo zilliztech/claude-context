@@ -53,6 +53,15 @@ export class OpenAIEmbedding extends Embedding {
         }
     }
 
+    async embedQuery(text: string): Promise<EmbeddingVector> {
+        // Only custom endpoints serving the exact repository models. Keep document input bare.
+        if (this.config.baseURL && /^papr-ai\/papr-embed-code-1-(?:0\.6b|4b)$/.test(this.config.model)) {
+            const prefix = 'Instruct: Given a code search query about a repository, retrieve the source code file that must be read or edited\nQuery:';
+            if (!text.startsWith(prefix)) return this.embed(prefix + text);
+        }
+        return this.embed(text);
+    }
+
     async embed(text: string): Promise<EmbeddingVector> {
         const processedText = this.preprocessText(text);
         const model = this.config.model || 'text-embedding-3-small';

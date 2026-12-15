@@ -55,6 +55,9 @@ export abstract class Embedding {
      */
     abstract embed(text: string): Promise<EmbeddingVector>;
 
+    /** Providers may transform dense queries without changing indexed text or sparse queries. */
+    embedQuery?(text: string): Promise<EmbeddingVector>;
+
     /**
      * Generate text embedding vectors in batch
      * @param texts Text array

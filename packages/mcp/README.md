@@ -67,6 +67,15 @@ See `getSupportedModels` in [`openai-embedding.ts`](https://github.com/zilliztec
 </details>
 
 <details>
+<summary>Self-hosted code embeddings through a compatible endpoint</summary>
+
+For a server you control that implements `/v1/embeddings`, set `EMBEDDING_PROVIDER=OpenAI`, `OPENAI_BASE_URL` to your server's `/v1` URL, `OPENAI_API_KEY` to its credential, and `EMBEDDING_MODEL` to `papr-ai/papr-embed-code-1-0.6b` (1024) or `papr-ai/papr-embed-code-1-4b` (2560). These are not OpenAI-hosted models. Never omit the custom URL. Source chunks and queries go to that endpoint; configure database access separately.
+
+Serve raw inputs with normalized last-token pooling. The client adds the model's `code_query` instruction only to dense search, not indexing or BM25. Disable automatic server-side prompts. Use a fresh collection and reindex after changing models. This does not install model weights or change the default provider.
+
+</details>
+
+<details>
 <summary><strong>2. VoyageAI Configuration</strong></summary>
 
 VoyageAI offers specialized code embeddings optimized for programming languages.
