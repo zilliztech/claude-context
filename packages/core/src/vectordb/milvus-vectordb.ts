@@ -640,6 +640,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
             const search_param_1 = {
                 data: Array.isArray(searchRequests[0].data) ? searchRequests[0].data : [searchRequests[0].data],
                 anns_field: searchRequests[0].anns_field, // "vector"
+                metric_type: MetricType.COSINE,
                 param: searchRequests[0].param, // {"nprobe": 10}
                 limit: searchRequests[0].limit
             };
@@ -647,6 +648,7 @@ export class MilvusVectorDatabase implements VectorDatabase {
             const search_param_2 = {
                 data: searchRequests[1].data, // query text for sparse search
                 anns_field: searchRequests[1].anns_field, // "sparse_vector"
+                metric_type: MetricType.BM25,
                 param: searchRequests[1].param, // {"drop_ratio_search": 0.2}
                 limit: searchRequests[1].limit
             };
@@ -696,6 +698,12 @@ export class MilvusVectorDatabase implements VectorDatabase {
             }, null, 2));
 
             const searchResult = await this.client.search(searchParams);
+            // The SDK may resolve with a non-success status and an empty results array.
+            const status = searchResult.status;
+            if ((status?.code && Number(status.code) !== 0) ||
+                (status?.error_code != null && !['Success', '0'].includes(String(status.error_code)))) {
+                throw new Error(`Milvus hybrid search failed: ${status.reason || status.error_code || status.code}`);
+            }
 
             console.log(`[MilvusDB] 🔍 Search executed, processing results...`);
 
