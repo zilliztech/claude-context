@@ -265,6 +265,12 @@ export class ToolHandlers {
             const localCodebases = new Set(this.snapshotManager.getIndexedCodebases());
             console.log(`[SNAPSHOT-RECONCILE] 📊 Found ${localCodebases.size} local codebases in snapshot`);
 
+            // A task can start or finish while we await a different collection.
+            // Persisted 'indexing' entries alone may be stale and still need recovery.
+            const recoveryCandidates = [...databaseCodebases]
+                .filter(path => !localCodebases.has(path) && !this.indexingTasks.has(path))
+                .map(path => ({ path, info: this.snapshotManager.getCodebaseInfo(path) }));
+
             let hasChanges = false;
 
             // Remove local codebases that don't exist in the vector database
@@ -286,34 +292,23 @@ export class ToolHandlers {
             // Add database codebases that are missing from local snapshot (recovery).
             // Query Milvus for the real row count — if unknown/empty, skip the write
             // so we don't persist a poisoning 0/0+completed entry (Issue #295).
-            for (const databaseCodebase of databaseCodebases) {
-                // Partial rows from our active task do not establish completion.
-                // Persisted 'indexing' entries alone may be stale and still need recovery.
-                if (this.indexingTasks.has(databaseCodebase)) {
-                    continue;
-                }
+            for (const { path: databaseCodebase, info } of recoveryCandidates) {
+                const hasChanged = () => this.indexingTasks.has(databaseCodebase)
+                    || this.snapshotManager.getCodebaseInfo(databaseCodebase) !== info;
+                if (hasChanged()) continue;
 
-                if (!localCodebases.has(databaseCodebase)) {
-                    const infoBeforeQuery = this.snapshotManager.getCodebaseInfo(databaseCodebase);
-                    const stats = await this.queryCollectionStats(databaseCodebase);
+                const stats = await this.queryCollectionStats(databaseCodebase);
+                if (hasChanged()) continue;
 
-                    // A task can start, finish, or fail while the database query awaits I/O.
-                    // State transitions replace the info object; preserve the newer state.
-                    if (this.indexingTasks.has(databaseCodebase)
-                        || this.snapshotManager.getCodebaseInfo(databaseCodebase) !== infoBeforeQuery) {
-                        continue;
-                    }
-
-                    if (stats) {
-                        this.snapshotManager.setCodebaseIndexed(databaseCodebase, {
-                            ...stats,
-                            status: 'completed' as const
-                        });
-                        hasChanges = true;
-                        console.log(`[SNAPSHOT-RECONCILE] ➕ Recovered codebase from the vector database: ${databaseCodebase} (rows=${stats.totalChunks})`);
-                    } else {
-                        console.log(`[SNAPSHOT-RECONCILE] ⏭️  Skipped recovery for ${databaseCodebase} (row count unknown or zero)`);
-                    }
+                if (stats) {
+                    this.snapshotManager.setCodebaseIndexed(databaseCodebase, {
+                        ...stats,
+                        status: 'completed' as const
+                    });
+                    hasChanges = true;
+                    console.log(`[SNAPSHOT-RECONCILE] ➕ Recovered codebase from the vector database: ${databaseCodebase} (rows=${stats.totalChunks})`);
+                } else {
+                    console.log(`[SNAPSHOT-RECONCILE] ⏭️  Skipped recovery for ${databaseCodebase} (row count unknown or zero)`);
                 }
             }
 

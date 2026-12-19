@@ -42,21 +42,23 @@ async function withFixture(
 }
 
 function createHarness(codebasePath: string, snapshot: SnapshotManager) {
-    const collectionName = "hybrid_code_chunks_reconcile_test";
+    const getCollectionName = (directory: string) => `hybrid_code_chunks_${path.basename(directory)}`;
+    const collectionName = getCollectionName(codebasePath);
     let collectionExists = false;
     let rowCount = 0;
     const entered = deferred<void>();
     const completion = deferred<void>();
     const database = {
         listCollections: async () => collectionExists ? [collectionName] : [],
-        getCollectionDescription: async () => `codebasePath:${codebasePath}`,
-        getCollectionRowCount: async () => rowCount,
+        getCollectionDescription: async (_name: string) => `codebasePath:${codebasePath}`,
+        getCollectionRowCount: async (_name: string) => rowCount,
         checkCollectionLimit: async () => true
     };
     const context = {
-        getCollectionName: () => collectionName,
+        getCollectionName,
         getVectorDatabase: () => database,
         hasIndex: async () => collectionExists,
+        clearIndex: async () => { collectionExists = false; rowCount = 0; },
         getEffectiveIgnorePatterns: async () => [],
         getEffectiveSupportedExtensions: () => [".ts"],
         getPreparedCollection: async () => { collectionExists = true; },
@@ -79,13 +81,14 @@ function createHarness(codebasePath: string, snapshot: SnapshotManager) {
     return {
         handlers,
         database,
+        getCollectionName,
         prepareCollection(rows: number) { collectionExists = true; rowCount = rows; },
         finish(error?: Error) {
             if (error) completion.reject(error);
             else completion.resolve();
         },
-        async start() {
-            const response = await handlers.handleIndexCodebase({ path: codebasePath });
+        async start(force = false) {
+            const response = await handlers.handleIndexCodebase({ path: codebasePath, force });
             assert.equal(response.isError, undefined, response.content[0].text);
             // Only read the registered promise to join the task during cleanup.
             // The public handler creates and removes the task itself.
@@ -130,6 +133,54 @@ test("status and search preserve an active indexing task until it completes", as
         assert.equal(snapshot.getCodebaseInfo(codebasePath)?.status, "indexed");
     });
 });
+
+for (const scenario of ["already running", "starts and completes", "starts and fails"] as const) {
+    test(`force re-index ${scenario} while recovering another collection`, async t => {
+        await withFixture(t, async (codebasePath, snapshot) => {
+            const otherPath = path.join(path.dirname(codebasePath), "other");
+            await mkdir(otherPath);
+            const harness = createHarness(codebasePath, snapshot);
+            const { database, getCollectionName } = harness;
+            const other = getCollectionName(otherPath);
+            harness.prepareCollection(0);
+            const active = scenario === "already running" ? await harness.start(true) : undefined;
+
+            const listCollections = database.listCollections;
+            database.listCollections = async () => [other, getCollectionName(codebasePath)];
+            database.getCollectionDescription = async name => `codebasePath:${name === other ? otherPath : codebasePath}`;
+            const originalCount = database.getCollectionRowCount;
+            database.getCollectionRowCount = async name => {
+                if (name !== other) return originalCount(name);
+                database.listCollections = listCollections;
+                const task = active ?? await harness.start(true);
+                harness.finish(scenario === "starts and fails" ? new Error("Indexing failed") : undefined);
+                await task.settled;
+                return 3;
+            };
+
+            try {
+                const status = await harness.handlers.handleGetIndexingStatus({ path: codebasePath });
+                const saved = new SnapshotManager();
+                saved.loadCodebaseSnapshot();
+                assert.equal(saved.getCodebaseStatus(otherPath), "indexed");
+                const info = saved.getCodebaseInfo(codebasePath);
+                if (scenario === "starts and fails") {
+                    assert.match(status.content[0].text, /Indexing failed/);
+                    assert.ok(info?.status === "indexfailed");
+                    assert.equal(info.errorMessage, "Indexing failed");
+                } else {
+                    assert.match(status.content[0].text, /12 files, 24 chunks/);
+                    assert.ok(info?.status === "indexed");
+                    assert.equal(info.indexedFiles, 12);
+                    assert.equal(info.totalChunks, 24);
+                }
+            } finally {
+                harness.finish();
+                await active?.settled;
+            }
+        });
+    });
+}
 
 test("recovery adopts an existing collection with no local snapshot", async t => {
     await withFixture(t, async (codebasePath, snapshot) => {
@@ -176,8 +227,8 @@ for (const transition of ["running", "completed", "failed"] as const) {
             const rowCount = deferred<number>();
             const originalCount = harness.database.getCollectionRowCount;
             let firstQuery = true;
-            harness.database.getCollectionRowCount = async () => {
-                if (!firstQuery) return originalCount();
+            harness.database.getCollectionRowCount = async name => {
+                if (!firstQuery) return originalCount(name);
                 firstQuery = false;
                 queried.resolve();
                 return rowCount.promise;
