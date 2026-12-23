@@ -98,13 +98,13 @@ export class LangChainCodeSplitter implements Splitter {
 
         const documents = await splitter.createDocuments([code]);
 
-        return documents.map((doc, index) => {
-            const lines = this.estimateLines(doc.pageContent, code);
+        return documents.map(doc => {
+            const lines = doc.metadata?.loc?.lines ?? this.estimateLines(doc.pageContent, code);
             return {
                 content: doc.pageContent,
                 metadata: {
-                    startLine: lines.start,
-                    endLine: lines.end,
+                    startLine: lines.from,
+                    endLine: lines.to,
                     language,
                     filePath,
                 },
@@ -112,21 +112,20 @@ export class LangChainCodeSplitter implements Splitter {
         });
     }
 
-    private estimateLines(chunk: string, originalCode: string): { start: number; end: number } {
+    private estimateLines(chunk: string, originalCode: string): { from: number; to: number } {
         // Simple line number estimation
-        const codeLines = originalCode.split('\n');
         const chunkLines = chunk.split('\n');
 
         // Find chunk position in original code
         const chunkStart = originalCode.indexOf(chunk);
         if (chunkStart === -1) {
-            return { start: 1, end: chunkLines.length };
+            return { from: 1, to: chunkLines.length };
         }
 
         const beforeChunk = originalCode.substring(0, chunkStart);
         const startLine = beforeChunk.split('\n').length;
         const endLine = startLine + chunkLines.length - 1;
 
-        return { start: startLine, end: endLine };
+        return { from: startLine, to: endLine };
     }
-} 
+}
