@@ -12,6 +12,7 @@ export class ToolHandlers {
     private snapshotManager: SnapshotManager;
     private indexingStats: { indexedFiles: number; totalChunks: number } | null = null;
     private currentWorkspace: string;
+    private allowedRoots?: string[];
     /**
      * Tracks active background indexing tasks per absolute codebase path so
      * clear_index can cancel and await them before dropping the collection.
@@ -21,9 +22,10 @@ export class ToolHandlers {
      */
     private indexingTasks: Map<string, { controller: AbortController; promise: Promise<void> }> = new Map();
 
-    constructor(context: Context, snapshotManager: SnapshotManager) {
+    constructor(context: Context, snapshotManager: SnapshotManager, allowedRoots?: string[]) {
         this.context = context;
         this.snapshotManager = snapshotManager;
+        this.allowedRoots = allowedRoots;
         this.currentWorkspace = process.cwd();
         console.log(`[WORKSPACE] Current workspace: ${this.currentWorkspace}`);
     }
@@ -359,7 +361,7 @@ export class ToolHandlers {
                 requestIgnorePatterns: customIgnorePatterns
             };
             // Force absolute path resolution - warn if relative path provided
-            const absolutePath = ensureAbsolutePath(codebasePath);
+            const absolutePath = ensureAbsolutePath(codebasePath, this.allowedRoots);
 
             // Validate path exists
             if (!fs.existsSync(absolutePath)) {
@@ -663,7 +665,7 @@ export class ToolHandlers {
             await this.reconcileSnapshotWithVectorDatabase();
 
             // Force absolute path resolution - warn if relative path provided
-            const absolutePath = ensureAbsolutePath(codebasePath);
+            const absolutePath = ensureAbsolutePath(codebasePath, this.allowedRoots);
 
             // Validate path exists
             if (!fs.existsSync(absolutePath)) {
@@ -875,7 +877,7 @@ export class ToolHandlers {
 
         try {
             // Force absolute path resolution - warn if relative path provided
-            const absolutePath = ensureAbsolutePath(codebasePath);
+            const absolutePath = ensureAbsolutePath(codebasePath, this.allowedRoots);
 
             // Validate path exists
             if (!fs.existsSync(absolutePath)) {
@@ -1004,7 +1006,7 @@ export class ToolHandlers {
 
         try {
             // Force absolute path resolution
-            const absolutePath = ensureAbsolutePath(codebasePath);
+            const absolutePath = ensureAbsolutePath(codebasePath, this.allowedRoots);
 
             // Validate path exists
             if (!fs.existsSync(absolutePath)) {
