@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { envManager } from "@zilliz/claude-context-core";
+import { ALLOWED_ROOTS_ENV, parseAllowedRoots } from "./utils.js";
 
 export interface ContextMcpConfig {
     name: string;
@@ -23,6 +24,8 @@ export interface ContextMcpConfig {
     milvusAddress?: string; // Optional, can be auto-resolved from token
     milvusToken?: string;
     collectionNameOverride?: string;
+    // Optional filesystem confinement allowlist (CLAUDE_CONTEXT_ALLOWED_ROOTS)
+    allowedRoots?: string[];
 }
 
 // Legacy format (v1) - for backward compatibility
@@ -184,7 +187,8 @@ export function createMcpConfig(): ContextMcpConfig {
         // Vector database configuration - address can be auto-resolved from token
         milvusAddress: envManager.get('MILVUS_ADDRESS'), // Optional, can be resolved from token
         milvusToken: envManager.get('MILVUS_TOKEN'),
-        collectionNameOverride: envManager.get('CODE_CHUNKS_COLLECTION_NAME_OVERRIDE')
+        collectionNameOverride: envManager.get('CODE_CHUNKS_COLLECTION_NAME_OVERRIDE'),
+        allowedRoots: parseAllowedRoots(envManager.get(ALLOWED_ROOTS_ENV))
     };
 
     return config;
@@ -200,6 +204,11 @@ export function logConfigurationSummary(config: ContextMcpConfig): void {
     console.log(`[MCP]   Milvus Address: ${config.milvusAddress || (config.milvusToken ? '[Auto-resolve from token]' : '[Not configured]')}`);
     if (config.collectionNameOverride) {
         console.log(`[MCP]   Collection Name Override: ✅ Configured`);
+    }
+    if (config.allowedRoots && config.allowedRoots.length > 0) {
+        console.log(`[MCP]   Allowed Roots (${ALLOWED_ROOTS_ENV}): ✅ ${config.allowedRoots.length} configured`);
+    } else {
+        console.log(`[MCP]   Allowed Roots (${ALLOWED_ROOTS_ENV}): ⚠️  Unrestricted (set ${ALLOWED_ROOTS_ENV} to confine host paths)`);
     }
 
     // Log provider-specific configuration without exposing sensitive data
